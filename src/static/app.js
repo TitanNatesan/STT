@@ -1,360 +1,615 @@
 /**
- * Multi-Model STT Frontend Application
- * Handles WebSocket communication, audio capture, and Chart.js visualization
+ * STT Studio - Frontend Controller
+ * Clean, maintainable JavaScript for the speech recognition dashboard
  */
 
+// ============================================
 // State
+// ============================================
 let socket = null;
 let audioContext = null;
 let processor = null;
-let stream = null;
+let mediaStream = null;
 let chart = null;
-let modelTranscripts = {};
-let sensitivity = 30;
+let transcripts = {};
+let activeEngines = new Set();
 
+// ============================================
 // DOM Elements
-const startBtn = document.getElementById('startBtn');
-const stopBtn = document.getElementById('stopBtn');
-const statusDiv = document.getElementById('status');
-const statusDot = document.getElementById('statusDot');
-const sensitivitySlider = document.getElementById('sensitivitySlider');
-const sensitivityValue = document.getElementById('sensitivityValue');
-const audioLevelBar = document.getElementById('audioLevel');
-const modelsContainer = document.getElementById('modelsContainer');
-const cpuValue = document.getElementById('cpuValue');
-const latencyCards = document.getElementById('latencyCards');
-const enhanceToggle = document.getElementById('enhanceToggle');
-const calibrateBtn = document.getElementById('calibrateBtn');
-const calibStatus = document.getElementById('calibStatus');
-const modelSelect = document.getElementById('modelSelect'); // New
+// ============================================
+const elements = {
+    startBtn: document.getElementById('startBtn'),
+    stopBtn: document.getElementById('stopBtn'),
+    statusDot: document.getElementById('statusDot'),
+    statusText: document.getElementById('statusText'),
+    engineList: document.getElementById('engineList'),
+    selectAllBtn: document.getElementById('selectAllBtn'),
+    selectNoneBtn: document.getElementById('selectNoneBtn'),
+    visualizer: document.getElementById('visualizer'),
+    sensitivitySlider: document.getElementById('sensitivitySlider'),
+    sensitivityValue: document.getElementById('sensitivityValue'),
+    enhanceToggle: document.getElementById('enhanceToggle'),
+    calibrateBtn: document.getElementById('calibrateBtn'),
+    cpuUsage: document.getElementById('cpuUsage'),
+    modelsContainer: document.getElementById('modelsContainer'),
+    latencyStats: document.getElementById('latencyStats'),
+    clearAllBtn: document.getElementById('clearAllBtn')
+};
 
-// Initialize Chart
+// ============================================
+// Initialization
+// ============================================
+document.addEventListener('DOMContentLoaded', () => {
+    initVisualizer();
+    initChart();
+    loadEngines();
+    bindEvents();
+});
+
+function initVisualizer() {
+    for (let i = 0; i < 24; i++) {
+        const bar = document.createElement('div');
+        bar.className = 'audio-bar';
+        elements.visualizer.appendChild(bar);
+    }
+}
+
 function initChart() {
     const ctx = document.getElementById('latencyChart').getContext('2d');
     chart = new Chart(ctx, {
         type: 'line',
-        data: {
-            labels: [],
-            datasets: []
-        },
+        data: { labels: [], datasets: [] },
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            animation: { duration: 0 },
+            animation: false,
             scales: {
                 x: { display: false },
                 y: {
                     beginAtZero: true,
-                    title: { display: true, text: 'Latency (ms)', color: '#4b5563' },
-                    grid: { color: 'rgba(0,0,0,0.05)' },
-                    ticks: { color: '#6b7280' }
+                    grid: { color: 'rgba(255,255,255,0.05)' },
+                    ticks: { color: '#64748b', font: { size: 10 } }
                 }
             },
             plugins: {
-                legend: { labels: { color: '#374151' } }
+                legend: {
+                    position: 'top',
+                    align: 'end',
+                    labels: {
+                        color: '#94a3b8',
+                        font: { size: 10 },
+                        usePointStyle: true,
+                        boxWidth: 6
+                    }
+                }
             }
         }
     });
 }
 
-// Fetch model info and create UI
-async function initModels() {
+function bindEvents() {
+    elements.startBtn.onclick = startSession;
+    elements.stopBtn.onclick = stopSession;
+    elements.selectAllBtn.onclick = () => toggleAllEngines(true);
+    elements.selectNoneBtn.onclick = () => toggleAllEngines(false);
+    elements.clearAllBtn.onclick = clearAllTranscripts;
+
+    elements.sensitivitySlider.oninput = (e) => {
+        elements.sensitivityValue.textContent = parseFloat(e.target.value).toFixed(2);
+        sendConfig();
+    };
+
+    elements.enhanceToggle.onclick = () => {
+        elements.enhanceToggle.classList.toggle('active');
+        sendConfig();
+    };
+
+    elements.calibrateBtn.onclick = () => {
+        if (socket?.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'start_calibration' }));
+        }
+    };
+}
+
+// ============================================
+// Engine Management
+// ============================================
+async function loadEngines() {
     try {
-        const response = await fetch('/api/models');
-        const data = await response.json();
+        const res = await fetch('/api/all-models');
+        const data = await res.json();
+        renderEngineList(data.models);
+        renderEngineCards(data.models);
+        setupChart(data.models);
+    } catch (err) {
+        console.error('Failed to load engines:', err);
+    }
+}
 
-        modelsContainer.innerHTML = '';
-        latencyCards.innerHTML = '';
-        chart.data.datasets = [];
+function renderEngineList(models) {
+    elements.engineList.innerHTML = '';
 
-        // Reset dropdown (keep "All" option)
-        modelSelect.innerHTML = '<option value="all">Compare All (Parallel)</option>';
+    models.forEach(model => {
+        // Show ready and available engines (not_downloaded goes to cards only)
+        const canSelect = model.status === 'ready' || model.status === 'available';
+        if (!canSelect) return;
 
-        data.models.forEach((model) => {
-            // Add to dropdown
-            const option = document.createElement('option');
-            option.value = model.id;
-            option.textContent = model.display_name;
-            modelSelect.appendChild(option);
+        const isLoaded = model.status === 'ready';
+        const isSelected = activeEngines.has(model.id);
 
-            // Create model card
-            const card = document.createElement('div');
-            card.className = 'card rounded-xl p-6 transition-all border border-gray-200';
-            card.id = `model-card-${model.id}`;
+        const item = document.createElement('div');
+        item.className = 'engine-item' + (isSelected ? ' active' : '');
+        item.dataset.engineId = model.id;
+        item.dataset.status = model.status;
+
+        // Status indicator with tooltip
+        let statusBadge = '';
+        if (isLoaded) {
+            statusBadge = '<span class="engine-status ready" title="Loaded in memory">●</span>';
+        } else {
+            statusBadge = '<span class="engine-status available" title="Available (will load on selection)">○</span>';
+        }
+
+        item.innerHTML = `
+            <div class="checkbox"></div>
+            <span class="engine-name">${model.display_name}</span>
+            <span class="engine-status-container">${statusBadge}</span>
+        `;
+
+        item.onclick = () => toggleEngine(model.id, item);
+        elements.engineList.appendChild(item);
+    });
+}
+
+async function toggleEngine(id, item) {
+    const wasActive = activeEngines.has(id);
+    const currentStatus = item.dataset.status;
+
+    if (wasActive) {
+        // Deselect and unload
+        activeEngines.delete(id);
+        item.classList.remove('active');
+
+        // Unload the engine if it was loaded
+        if (currentStatus === 'ready') {
+            item.querySelector('.engine-status-container').innerHTML =
+                '<span class="engine-status loading">⟳</span>';
+
+            try {
+                await fetch('/api/unload-engine', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ engine_id: id })
+                });
+
+                // Refresh to update status
+                await loadEngines();
+            } catch (err) {
+                console.error('Failed to unload engine:', err);
+            }
+        }
+    } else {
+        // Select and load if not already loaded
+        activeEngines.add(id);
+        item.classList.add('active');
+
+        // Load the engine if it's not already loaded
+        if (currentStatus === 'available') {
+            item.querySelector('.engine-status-container').innerHTML =
+                '<span class="engine-status loading">⟳</span>';
+
+            try {
+                const res = await fetch('/api/load-engines', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ engines: [id] })
+                });
+                const result = await res.json();
+
+                if (result.success) {
+                    // Refresh to update status
+                    await loadEngines();
+                } else {
+                    console.error('Failed to load engine:', result);
+                    activeEngines.delete(id);
+                    item.classList.remove('active');
+                }
+            } catch (err) {
+                console.error('Failed to load engine:', err);
+                activeEngines.delete(id);
+                item.classList.remove('active');
+            }
+        }
+    }
+
+    updateCardVisibility();
+}
+
+function toggleAllEngines(select) {
+    document.querySelectorAll('.engine-item').forEach(item => {
+        const id = item.dataset.engineId;
+        if (select) {
+            activeEngines.add(id);
+            item.classList.add('active');
+        } else {
+            activeEngines.delete(id);
+            item.classList.remove('active');
+        }
+    });
+    updateCardVisibility();
+    sendConfig();
+}
+
+function updateCardVisibility() {
+    document.querySelectorAll('.engine-card').forEach(card => {
+        const id = card.dataset.engineId;
+        if (id) {
+            card.style.display = activeEngines.has(id) ? 'flex' : 'none';
+        }
+    });
+}
+
+function renderEngineCards(models) {
+    elements.modelsContainer.innerHTML = '';
+    elements.latencyStats.innerHTML = '';
+
+    models.forEach(model => {
+        const isReady = model.status === 'ready';
+
+        const card = document.createElement('div');
+        card.className = 'engine-card';
+        card.dataset.engineId = model.id;
+
+        if (isReady) {
+            // Determine processing type
+            const isRealtime = model.id.includes('vosk') || model.id.includes('google');
+            const processingBadge = isRealtime
+                ? '<span class="badge badge-realtime" title="Word-by-word updates">Real-time</span>'
+                : '<span class="badge badge-batch" title="2-3 second chunks">Near Real-time</span>';
+
             card.innerHTML = `
-                <div class="flex justify-between items-center mb-4 pb-4 border-b border-gray-200">
-                    <div class="flex items-center gap-2 font-semibold text-gray-900">
-                        <div class="w-3 h-3 rounded-full" style="background: ${model.color}"></div>
+                <div class="card-header">
+                    <div class="card-title">
+                        <div class="card-dot" style="background: ${model.color}"></div>
                         ${model.display_name}
                     </div>
-                    <div class="text-sm text-gray-600">
-                        <span id="latency-${model.id}" class="text-gray-900 font-semibold">0</span>ms
+                    <div class="header-actions">
+                        <button class="btn-icon-sm" onclick="clearTranscript('${model.id}')" title="Clear transcript">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="3 6 5 6 21 6"></polyline>
+                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                            </svg>
+                        </button>
+                        ${processingBadge}
+                        <span class="badge badge-live">Live</span>
                     </div>
                 </div>
-                <div id="output-${model.id}" class="min-h-[150px] max-h-[250px] overflow-y-auto p-4 bg-gray-50 rounded-lg text-base leading-relaxed text-gray-800 border border-gray-200"></div>
+                <div class="transcription-body" id="output-${model.id}"></div>
             `;
-            modelsContainer.appendChild(card);
+            transcripts[model.id] = { final: '', partial: '' };
 
-            modelTranscripts[model.id] = { final: '', partial: '' };
-
-            // Create latency stat card
-            const statCard = document.createElement('div');
-            statCard.className = 'bg-gray-50 rounded-lg p-4 text-center min-w-[120px] border border-gray-200';
-            statCard.id = `stat-card-${model.id}`;
-            statCard.innerHTML = `
-                <div class="text-xs font-medium text-gray-600 mb-1">${model.display_name}</div>
-                <div id="avg-latency-${model.id}" class="text-2xl font-bold" style="color: ${model.color}">${0}ms</div>
+            // Latency stat card
+            const stat = document.createElement('div');
+            stat.className = 'latency-stat-card';
+            stat.id = `stat-${model.id}`;
+            stat.innerHTML = `
+                <div class="latency-value" style="color: ${model.color}" id="latency-${model.id}">0ms</div>
+                <div class="latency-label">${model.display_name.split(' ')[0]}</div>
             `;
-            latencyCards.appendChild(statCard);
+            elements.latencyStats.appendChild(stat);
+        } else {
+            card.innerHTML = `
+                <div class="card-header">
+                    <div class="card-title" style="opacity: 0.5">${model.display_name}</div>
+                    <span class="badge badge-pending">Pending</span>
+                </div>
+                <div class="transcription-body" style="display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 1rem;">
+                    <p class="text-muted">Model not downloaded</p>
+                    <button class="btn btn-outline" onclick="downloadModel('${model.id}')">Download</button>
+                    <span class="text-muted" id="dl-status-${model.id}" style="font-size: 0.7rem;"></span>
+                </div>
+            `;
+        }
 
-            // Add chart dataset
+        elements.modelsContainer.appendChild(card);
+    });
+}
+
+function setupChart(models) {
+    chart.data.datasets = [];
+
+    models.forEach(model => {
+        if (model.status === 'ready') {
             chart.data.datasets.push({
                 label: model.display_name,
                 data: [],
                 borderColor: model.color,
-                backgroundColor: model.color + '33',
-                tension: 0.3,
+                backgroundColor: model.color + '20',
+                tension: 0.4,
                 fill: true,
-                pointRadius: 0
+                pointRadius: 0,
+                borderWidth: 2
             });
-        });
+        }
+    });
 
-        chart.update();
-    } catch (error) {
-        console.error('Failed to fetch models:', error);
+    chart.update();
+}
+
+async function downloadModel(id) {
+    const statusEl = document.getElementById(`dl-status-${id}`);
+    statusEl.textContent = 'Downloading...';
+
+    try {
+        const res = await fetch(`/api/download-model/${id}`, { method: 'POST' });
+        const result = await res.json();
+
+        if (result.success) {
+            statusEl.textContent = 'Success! Reloading...';
+            setTimeout(loadEngines, 1000);
+        } else {
+            statusEl.textContent = 'Error: ' + result.message;
+        }
+    } catch (err) {
+        statusEl.textContent = 'Network error';
     }
 }
 
-// Start recording
-async function startRecording() {
-    startBtn.disabled = true;
-    stopBtn.disabled = false;
+function clearTranscript(id) {
+    if (transcripts[id]) {
+        transcripts[id] = { final: '', partial: '' };
+        const el = document.getElementById(`output-${id}`);
+        if (el) el.innerHTML = '';
+    }
+}
+
+function clearAllTranscripts() {
+    Object.keys(transcripts).forEach(id => clearTranscript(id));
+}
+
+// Make functions globally accessible for inline onclick handlers
+window.clearTranscript = clearTranscript;
+window.clearAllTranscripts = clearAllTranscripts;
+
+// ============================================
+// Session Management
+// ============================================
+async function startSession() {
+    elements.startBtn.disabled = true;
+    elements.stopBtn.disabled = false;
+    elements.calibrateBtn.disabled = false;
+
+    // Get selected engines
+    const selectedEngines = Array.from(activeEngines);
+
+    if (selectedEngines.length === 0) {
+        updateStatus('No engines selected', 'offline');
+        elements.startBtn.disabled = false;
+        elements.stopBtn.disabled = true;
+        return;
+    }
+
+    updateStatus('Checking engines...', 'connecting');
+
+    // Ensure selected engines are loaded
+    try {
+        const res = await fetch('/api/all-models');
+        const data = await res.json();
+
+        const loadedEngines = data.models
+            .filter(m => m.status === 'ready')
+            .map(m => m.id);
+
+        const needsLoading = selectedEngines.filter(id => !loadedEngines.includes(id));
+
+        if (needsLoading.length > 0) {
+            updateStatus(`Loading ${needsLoading.length} engine(s)...`, 'connecting');
+
+            const loadRes = await fetch('/api/load-engines', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ engines: needsLoading })
+            });
+            const loadResult = await loadRes.json();
+
+            if (!loadResult.success) {
+                updateStatus('Failed to load engines', 'offline');
+                elements.startBtn.disabled = false;
+                elements.stopBtn.disabled = true;
+                return;
+            }
+
+            // Refresh engine list
+            await loadEngines();
+        }
+
+    } catch (err) {
+        console.error('Failed to check engines:', err);
+        updateStatus('Engine check error', 'offline');
+        elements.startBtn.disabled = false;
+        elements.stopBtn.disabled = true;
+        return;
+    }
+
     updateStatus('Connecting...', 'connecting');
 
-    Object.keys(modelTranscripts).forEach(id => {
-        modelTranscripts[id] = { final: '', partial: '' };
-        const output = document.getElementById(`output-${id}`);
-        if (output) output.innerHTML = '';
+    // Clear transcripts
+    Object.keys(transcripts).forEach(id => {
+        transcripts[id] = { final: '', partial: '' };
+        const el = document.getElementById(`output-${id}`);
+        if (el) el.innerHTML = '';
     });
 
     socket = new WebSocket(`ws://${window.location.host}/ws`);
 
-    socket.onopen = async () => {
-        updateStatus('Connected', 'connected');
-        sendConfig(); // Send initial config
-        await initAudio();
+    socket.onopen = () => {
+        updateStatus('Online', 'online');
+        sendConfig();
+        initAudio();
     };
 
-    socket.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-
-        if (data.type === 'calibration_status') {
-            if (data.status === 'recording') {
-                calibStatus.textContent = "Silence...";
-            } else if (data.status === 'complete') {
-                calibStatus.textContent = "Active ✔";
-                calibStatus.classList.remove("text-yellow-300", "animate-pulse");
-                calibStatus.classList.add("text-green-400");
-                calibrateBtn.disabled = false;
-                setTimeout(() => {
-                    calibStatus.textContent = "Room Noise";
-                    calibStatus.classList.remove("text-green-400");
-                }, 3000);
-            }
-            return;
-        }
-
-        handleResults(data);
+    socket.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        handleMessage(data);
     };
 
     socket.onclose = () => {
-        updateStatus('Disconnected', 'disconnected');
-        stopRecordingCleanup();
+        updateStatus('Offline', 'offline');
+        cleanup();
     };
 
-    socket.onerror = (error) => {
-        console.error('WebSocket error:', error);
-        updateStatus('Error', 'error');
+    socket.onerror = () => {
+        updateStatus('Error', 'offline');
+        cleanup();
     };
 }
 
-function stopRecording() {
-    if (socket) socket.close();
-    stopRecordingCleanup();
+function stopSession() {
+    if (socket) {
+        socket.close();
+    }
 }
 
-function stopRecordingCleanup() {
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
+function cleanup() {
+    elements.startBtn.disabled = false;
+    elements.stopBtn.disabled = true;
+    elements.calibrateBtn.disabled = true;
 
-    if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-        stream = null;
+    if (mediaStream) {
+        mediaStream.getTracks().forEach(t => t.stop());
+        mediaStream = null;
     }
 
-    if (audioContext && audioContext.state !== 'closed') {
+    if (audioContext) {
         audioContext.close();
         audioContext = null;
     }
-    processor = null;
+
+    // Reset visualizer
+    Array.from(elements.visualizer.children).forEach(bar => {
+        bar.style.height = '3px';
+    });
 }
 
+function updateStatus(text, state) {
+    elements.statusText.textContent = text;
+    elements.statusDot.className = 'status-dot ' + state;
+}
+
+// ============================================
+// Audio Processing
+// ============================================
 async function initAudio() {
     try {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-        stream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        audioContext = new AudioContext({ sampleRate: 16000 });
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true }
         });
 
-        const source = audioContext.createMediaStreamSource(stream);
+        const source = audioContext.createMediaStreamSource(mediaStream);
         processor = audioContext.createScriptProcessor(4096, 1, 1);
 
         source.connect(processor);
         processor.connect(audioContext.destination);
 
         processor.onaudioprocess = (e) => {
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                const inputData = e.inputBuffer.getChannelData(0);
-                const buffer = new ArrayBuffer(inputData.length * 2);
-                const view = new DataView(buffer);
+            if (socket?.readyState === WebSocket.OPEN) {
+                const input = e.inputBuffer.getChannelData(0);
+                const buffer = new Int16Array(input.length);
 
-                for (let i = 0; i < inputData.length; i++) {
-                    let s = Math.max(-1, Math.min(1, inputData[i]));
-                    s = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                    view.setInt16(i * 2, s, true);
+                for (let i = 0; i < input.length; i++) {
+                    buffer[i] = Math.max(-1, Math.min(1, input[i])) * 0x7FFF;
                 }
+
                 socket.send(buffer);
             }
         };
-    } catch (error) {
-        console.error('Audio init error:', error);
-        updateStatus('Microphone error', 'error');
+    } catch (err) {
+        console.error('Audio init failed:', err);
+        updateStatus('Mic Error', 'offline');
     }
 }
 
-function handleResults(data) {
+// ============================================
+// Message Handling
+// ============================================
+function handleMessage(data) {
+    // Audio level visualization
     if (data.audio_level !== undefined) {
-        audioLevelBar.style.width = `${data.audio_level * 100}%`;
+        updateVisualizer(data.audio_level);
     }
 
+    // CPU usage
     if (data.cpu_percent !== undefined) {
-        cpuValue.textContent = `${data.cpu_percent.toFixed(1)}%`;
+        elements.cpuUsage.textContent = data.cpu_percent.toFixed(0) + '%';
     }
 
+    // Transcription results
     if (data.models) {
-        data.models.forEach(model => {
-            const transcript = modelTranscripts[model.id];
-            if (!transcript) return;
+        data.models.forEach(m => {
+            const t = transcripts[m.id];
+            if (!t) return;
 
-            if (model.result_type === 'final' && model.text) {
-                transcript.final += model.text + ' ';
-                transcript.partial = '';
-            } else if (model.result_type === 'partial') {
-                transcript.partial = model.text;
+            if (m.result_type === 'final') {
+                t.final += m.text + ' ';
+                t.partial = '';
+            } else {
+                t.partial = m.text;
             }
 
-            const output = document.getElementById(`output-${model.id}`);
-            if (output) {
-                output.innerHTML = `<span class="text-gray-900 font-medium">${transcript.final}</span><span class="text-gray-500 italic">${transcript.partial}</span>`;
-                output.scrollTop = output.scrollHeight;
+            const el = document.getElementById(`output-${m.id}`);
+            if (el) {
+                el.innerHTML = `<span class="final-text">${t.final}</span><span class="partial-text">${t.partial}</span>`;
+                el.scrollTop = el.scrollHeight;
             }
 
-            const latencyEl = document.getElementById(`latency-${model.id}`);
-            if (latencyEl) latencyEl.textContent = model.stats.latency_ms;
+            // Update latency
+            const latencyEl = document.getElementById(`latency-${m.id}`);
+            if (latencyEl) {
+                latencyEl.textContent = m.stats.avg_latency_ms + 'ms';
+            }
 
-            const avgLatencyEl = document.getElementById(`avg-latency-${model.id}`);
-            if (avgLatencyEl) avgLatencyEl.textContent = `${model.stats.avg_latency_ms}ms`;
-
-            const datasetIndex = chart.data.datasets.findIndex(ds => ds.label === model.stats.display_name);
-            if (datasetIndex !== -1) {
-                chart.data.datasets[datasetIndex].data = model.stats.latency_history;
+            // Update chart
+            const dsIdx = chart.data.datasets.findIndex(d => d.label === m.stats.display_name);
+            if (dsIdx !== -1) {
+                chart.data.datasets[dsIdx].data = m.stats.latency_history;
             }
         });
 
-        if (data.models.length > 0 && data.models[0].stats.latency_history) {
+        if (data.models.length > 0) {
             chart.data.labels = data.models[0].stats.latency_history.map((_, i) => i);
+            chart.update('none');
         }
-        chart.update('none');
     }
 }
 
-function updateStatus(text, state) {
-    statusDiv.textContent = text;
-    statusDot.className = 'w-3 h-3 rounded-full status-dot';
-    if (state === 'connected') {
-        statusDot.classList.add('bg-green-500', 'connected', 'shadow-lg', 'shadow-green-500/50');
-    } else if (state === 'error') {
-        statusDot.classList.add('bg-red-500');
-    } else if (state === 'connecting') {
-        statusDot.classList.add('bg-yellow-500');
-    } else {
-        statusDot.classList.add('bg-gray-400');
+function updateVisualizer(level) {
+    const bars = elements.visualizer.children;
+    const scaledLevel = level * 100;
+
+    for (let i = 0; i < bars.length; i++) {
+        const center = bars.length / 2;
+        const dist = Math.abs(i - center) / center;
+        const factor = 1 - dist * dist;
+        const randomness = 0.7 + Math.random() * 0.6;
+        const height = Math.max(3, Math.min(50, scaledLevel * factor * randomness * 1.2));
+
+        bars[i].style.height = height + 'px';
     }
 }
 
-// Event listeners
-startBtn.addEventListener('click', startRecording);
-stopBtn.addEventListener('click', stopRecording);
-
+// ============================================
+// Configuration
+// ============================================
 function sendConfig() {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({
-            type: 'config',
-            sensitivity: sensitivity / 100,
-            enhance: enhanceToggle.checked,
-            active_model: modelSelect.value
-        }));
-    }
+    if (socket?.readyState !== WebSocket.OPEN) return;
+
+    const engines = Array.from(activeEngines);
+
+    socket.send(JSON.stringify({
+        type: 'config',
+        sensitivity: parseFloat(elements.sensitivitySlider.value),
+        enhance: elements.enhanceToggle.classList.contains('active'),
+        active_model: engines.length === document.querySelectorAll('.engine-item').length ? 'all' : engines
+    }));
 }
-
-function updateUIForSelection() {
-    const selected = modelSelect.value;
-    const cards = modelsContainer.children;
-    const stats = latencyCards.children;
-
-    for (let card of cards) {
-        const modelId = card.id.replace('model-card-', '');
-        if (selected === 'all' || modelId === selected) {
-            card.style.opacity = '1';
-            card.style.display = 'block';
-        } else {
-            card.style.opacity = '0.3';
-            card.style.display = 'none'; // Optional: hide completely
-        }
-    }
-
-    // Also update chart visibility if possible (simplified here)
-}
-
-sensitivitySlider.addEventListener('input', (e) => {
-    sensitivity = parseInt(e.target.value);
-    sensitivityValue.textContent = `${sensitivity}%`;
-    sendConfig();
-});
-
-enhanceToggle.addEventListener('change', () => {
-    sendConfig();
-});
-
-modelSelect.addEventListener('change', () => {
-    sendConfig();
-    updateUIForSelection();
-});
-
-calibrateBtn.addEventListener('click', () => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-
-    if (startBtn.disabled) { // If recording
-        socket.send(JSON.stringify({ type: 'start_calibration' }));
-        calibrateBtn.disabled = true;
-        calibStatus.textContent = "Listening...";
-        calibStatus.classList.add("text-yellow-300", "animate-pulse");
-    } else {
-        alert("Please start recording first to calibrate.");
-    }
-});
-
-document.addEventListener('DOMContentLoaded', () => {
-    initChart();
-    initModels();
-});

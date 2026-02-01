@@ -41,10 +41,10 @@ process = psutil.Process(os.getpid())
 
 @app.on_event("startup")
 async def startup_event():
-    """Load all engines on startup."""
-    logger.info("Loading STT engines...")
-    engine_manager.load_engines()
-    logger.info("All available engines loaded.")
+    """Register engines on startup (no loading)."""
+    logger.info("Registering STT engines (lazy loading enabled)...")
+    engine_manager.register_engines()
+    logger.info("Engines registered. They will load when user starts a session.")
 
 
 @app.get("/")
@@ -55,8 +55,52 @@ async def get():
 
 @app.get("/api/models")
 async def get_models():
-    """Get information about loaded engines."""
+    """Get information about loaded engines only."""
     return {"models": engine_manager.get_engine_info()}
+
+
+@app.get("/api/all-models")
+async def get_all_models():
+    """Get information about all engines (loaded + available for download)."""
+    return {"models": engine_manager.get_all_engines_info()}
+
+
+@app.post("/api/download-model/{model_id}")
+async def download_model(model_id: str):
+    """Download and load a specific model on-demand."""
+    result = engine_manager.download_and_load_engine(model_id)
+    return result
+
+
+@app.post("/api/load-engines")
+async def load_engines(data: dict):
+    """Load selected engines for a session."""
+    engine_ids = data.get("engines", [])
+    if not engine_ids:
+        return {"success": False, "message": "No engines specified"}
+    
+    result = engine_manager.load_selected_engines(engine_ids)
+    return {"success": True, **result}
+
+
+@app.post("/api/unload-engine")
+async def unload_engine(data: dict):
+    """Unload a specific engine to free memory."""
+    engine_id = data.get("engine_id")
+    if not engine_id:
+        return {"success": False, "message": "No engine ID specified"}
+    
+    success = engine_manager.unload_engine(engine_id)
+    if success:
+        return {"success": True, "message": f"Engine {engine_id} unloaded"}
+    return {"success": False, "message": "Engine not found or not loaded"}
+
+
+@app.post("/api/unload-all")
+async def unload_all_engines():
+    """Unload all engines to free memory."""
+    engine_manager.unload_all()
+    return {"success": True, "message": "All engines unloaded"}
 
 
 @app.websocket("/ws")
@@ -137,7 +181,13 @@ async def websocket_endpoint(websocket: WebSocket):
                 audio_level = calculate_audio_level(processed_bytes)
                 
                 # Process through active engine(s)
-                active_engines = [active_model] if active_model != "all" else None
+                if active_model == "all":
+                    active_engines = None
+                elif isinstance(active_model, list):
+                    active_engines = active_model
+                else:
+                    active_engines = [active_model]
+                
                 results = engine_manager.process_audio(processed_bytes, active_engines=active_engines)
                 
                 # Get CPU usage
